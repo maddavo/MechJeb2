@@ -65,6 +65,9 @@ namespace MuMech.Landing
         internal static bool UsesIntegratedTargeted(string body,bool atmosphere,bool targeted)
             =>body=="Duna"&&atmosphere&&targeted;
 
+        internal static bool EngineSignatureIncludesThrottlePercentages(bool differentialThrottle)
+            =>!differentialThrottle;
+
         internal static string CheckContext(bool active,bool packed,bool landed,double warp,bool target,
             bool deployChutes,int parachuteCount,bool parachuteDeployed,bool rcsActive,bool minThrottle,
             bool differential,bool smoothing,bool far,int parts)
@@ -74,7 +77,8 @@ namespace MuMech.Landing
             if(parachuteDeployed||(deployChutes&&parachuteCount>0))return "parachute dynamics unsupported";
             if(rcsActive)return "active RCS unsupported";
             if(minThrottle)return "minimum throttle floor unsupported";
-            if(differential)return "differential throttle model unsupported";
+            // Differential throttle is a supported attitude-torque allocator;
+            // it must not suspend the independent main-throttle guidance.
             if(smoothing)return "throttle smoothing model unsupported";
             if(far)return "FAR aerodynamics unsupported";
             if(parts<1||parts>512)return "unsupported part count";

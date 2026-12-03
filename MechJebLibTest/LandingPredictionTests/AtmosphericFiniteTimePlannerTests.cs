@@ -182,6 +182,20 @@ namespace MechJebLibTest.LandingPredictionTests
             Assert.Equal("trajectory deviation",t.Track(sideways,.53,4,1,0,0).Reason);
         }
 
+        private static Tracker OrbitalBurnTracker()
+        {
+            var a=new D.State(0,X*400000,Y*1500,1000,X);
+            var b=new D.State(10,X*390000,Y*1400,990,X);
+            var command=new D.Command(.5,X);
+            var points=new System.Collections.Generic.List<F.Point>{new F.Point(a,command,10)};
+            var history=new System.Collections.Generic.List<R.Segment>{new R.Segment(0,10,command)};
+            var result=new P.Candidate(new P.Profile(0,0,new D.Command(0,X)),D.Outcome.ContactWithinLimits,
+                b,0,0,0,0,1);
+            var candidate=new F.Candidate(new F.Profile(0,10),result,0,0,0,points,history);
+            var env=new D.Environment(320000,0,default,0,null,null,0,320000,0);
+            return new Tracker(env,Engine(),new D.Limits(100,20,0,0,.1),Settings(cap:1),candidate);
+        }
+
         private static Tracker PoweredTracker()
         {
             // Synthetic command history tests the tracker contract, not
@@ -270,6 +284,19 @@ namespace MechJebLibTest.LandingPredictionTests
             Assert.True(b.Valid);
             Assert.Equal(0,b.Command.Throttle);
             Assert.Equal(X.X,b.Command.Direction.X,9);
+            var orbital=OrbitalBurnTracker();
+            Assert.True(orbital.ReferenceAt(0,out var orbitalState,out _));
+            var nominal=orbital.Track(orbitalState,10000,8,1,0,0);
+            Assert.True(nominal.Valid);
+            Assert.InRange(nominal.Command.Throttle,0,1);
+            var displaced=new D.State(orbitalState.UT,orbitalState.R+Y*20,orbitalState.Velocity,
+                orbitalState.Mass,orbitalState.Forward);
+            var feedback=orbital.Track(displaced,10000,8,1,0,0);
+            Assert.True(feedback.Valid,feedback.Reason);
+            Assert.InRange(feedback.Command.Throttle,0,1);
+            Assert.True(feedback.Command.Throttle>nominal.Command.Throttle);
+            Assert.True(feedback.Command.Direction.Valid&&feedback.Command.Direction.Length>.99);
+            Assert.False(orbital.Track(orbitalState,10000,8,.8,0,0).Valid);
         }
 
         [Fact]
@@ -675,7 +702,10 @@ namespace MechJebLibTest.LandingPredictionTests
                 MuMech.Landing.DunaLandingAdmission.Choose(env,orbit,0,0,out var reason));
             Assert.Null(reason);
             Assert.Null(MuMech.Landing.DunaLandingAdmission.CheckContext(true,false,false,1,true,
-                true,0,false,false,false,false,false,false,30));
+                true,0,false,false,false,true,false,false,30));
+            Assert.Equal("throttle smoothing model unsupported",
+                MuMech.Landing.DunaLandingAdmission.CheckContext(true,false,false,1,true,
+                true,0,false,false,false,false,true,false,30));
             Assert.Equal("parachute dynamics unsupported",
                 MuMech.Landing.DunaLandingAdmission.CheckContext(true,false,false,1,true,
                 true,1,false,false,false,false,false,false,30));
@@ -781,16 +811,23 @@ namespace MechJebLibTest.LandingPredictionTests
         [Fact]
         public void LargePlaneChangeSeedIncludesFullNormalAndRetrogradeImpulse()
         {
+            Assert.Equal(.85,Strategic.NominalBurnThrottleFraction,10);
             // 45-degree out-of-plane target, with a lower transfer speed.
             double speed=850,desired=790,angle=Math.PI/4;
             D.V wanted=Y*Math.Cos(angle)+Z*Math.Sin(angle);
             Assert.True(Strategic.PlaneChangeSeed(X,Y,Z,wanted,speed,desired,out double dv,out double normal));
             Assert.InRange(normal,.75,.99);
             Assert.InRange((Y*speed+(Y*(-Math.Sqrt(1-normal*normal))+Z*normal)*dv-wanted*desired).Length,0,1e-9);
+            Assert.True(Strategic.PlaneChangeSeed(X,Y,Z,wanted,120,speed,desired,
+                out double eccentricDv,out _,out var eccentricDirection));
+            Assert.True(eccentricDv>dv);
+            Assert.True((eccentricDirection*eccentricDv-(wanted*desired-(X*120+Y*speed))).Length<1e-9);
             double flow=367.09782481193542,force=1295999.2749222436,mass=288301.10267270356;
-            double duration=Strategic.SeedBurnTime(dv,mass,force,flow,.85);
+            double duration=Strategic.SeedBurnTime(dv,mass,force,flow,1);
+            double ordinaryDuration=Strategic.SeedBurnTime(dv,mass,force,flow,.85);
             Assert.InRange(duration,1,300);
-            Assert.InRange(Math.Abs((force/flow)*Math.Log(mass/(mass-duration*flow*.85))-dv),0,1e-9);
+            Assert.True(duration<ordinaryDuration);
+            Assert.InRange(Math.Abs((force/flow)*Math.Log(mass/(mass-duration*flow))-dv),0,1e-9);
             Assert.True(Strategic.PlaneChangeSeed(X,Y,Z,Y*Math.Cos(angle)-Z*Math.Sin(angle),
                 speed,desired,out double oppositeDv,out double oppositeNormal));
             Assert.Equal(dv,oppositeDv,8);
@@ -1304,16 +1341,21 @@ namespace MechJebLibTest.LandingPredictionTests
         }
 
         [Fact]
-        public void StrategicBurnRetainsThrottleHeadroomAndPreservesImpulse()
+        public void StrategicFixedBurnUsesFullThrottleAndEndsAtScheduledCutoff()
         {
             var env=Env(301363211975.0978);var state=Circular(env);
             var settings=new Strategic.Settings(Settings(cap:1),preparation:1,maxWait:10,maxBurn:40);
             var lim=Limits(step:.125);
+            const double duration=25;
             var prefix=Strategic.EvaluatePrefix(env,Engine(),lim,state,settings,
-                new Strategic.Burn(1,25/.85,0,.85),10000,true);
+                new Strategic.Burn(1,duration,0,1,Y*(-1)),10000,true);
             Assert.Equal(D.Outcome.Advanced,prefix.Outcome);
+            var powered=prefix.Points.Where(p=>p.Command.Throttle>0).ToArray();
+            Assert.NotEmpty(powered);
+            Assert.All(powered,p=>Assert.Equal(1,p.Command.Throttle,10));
             Assert.Equal(975,prefix.End.Mass,7);
-            Assert.All(prefix.Points.Where(p=>p.Command.Throttle>0),p=>Assert.Equal(.85,p.Command.Throttle,10));
+            Assert.Equal(1+duration,prefix.BurnEndUT,8);
+            Assert.InRange(Strategic.SeedBurnTime(100,1000,10000,1,1),.5,40);
             Assert.Equal(D.Outcome.InvalidInput,Strategic.EvaluatePrefix(env,Engine(),lim,state,settings,
                 new Strategic.Burn(1,25,0,1.1),10000).Outcome);
         }

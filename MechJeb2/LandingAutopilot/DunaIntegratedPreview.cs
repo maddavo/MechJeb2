@@ -29,7 +29,7 @@ namespace MuMech.Landing
             internal Guid Vessel;
             internal uint[] Parts;
             internal uint ReferencePart;
-            internal string EngineConfiguration;
+            internal string EngineConfiguration,EngineConfigurationWithoutThrottle;
             internal double Latitude,Longitude,UT,Mass,Cap,Warp,DragArea,UsableFuel,Reserve;
             internal D.State Initial;
             internal DunaLandingAdmission.SolverFrame Frame;
@@ -143,9 +143,11 @@ namespace MuMech.Landing
         private static string Num(double x,string format="F1")=>D.Finite(x)?x.ToString(format,CultureInfo.InvariantCulture):"unknown";
         private static void Require(bool ok,string reason){if(!ok)throw new InvalidOperationException(reason);}
 
-        // Configuration identity excludes attained throttle, pressure and
-        // current thrust (those vary during the validated trajectory).
-        internal static string EngineSignature(Vessel v)
+        // Configuration identity excludes per-engine thrustPercentage:
+        // differential-throttle attitude control deliberately changes it on
+        // every allocation. Ignition, operational state, lock and flow remain
+        // compatibility inputs.
+        internal static string EngineSignature(Vessel v,bool includeThrottlePercentages)
         {
             var text=new System.Text.StringBuilder();
             int modules=0;
@@ -157,8 +159,9 @@ namespace MuMech.Landing
                     text.Append(part.flightID).Append(':').Append(i).Append(':')
                         .Append(e.EngineIgnited).Append(':').Append(e.isEnabled).Append(':')
                         .Append(e.isOperational).Append(':').Append(e.throttleLocked).Append(':')
-                        .Append(Num(e.maxFuelFlow,"R")).Append(':').Append(Num(e.minFuelFlow,"R")).Append(':')
-                        .Append(Num(e.thrustPercentage,"R")).Append(';');
+                        .Append(Num(e.maxFuelFlow,"R")).Append(':').Append(Num(e.minFuelFlow,"R"));
+                    if(includeThrottlePercentages)text.Append(':').Append(Num(e.thrustPercentage,"R"));
+                    text.Append(';');
                 }
             return text.ToString();
         }
@@ -411,7 +414,7 @@ namespace MuMech.Landing
                 DensityByAltitude=new D.Curve(density),EngineIspByPressure=curve,Atmosphere=atmosphere.At,
                 Propulsion=propulsion,FrameA=frame.AtCapture.A,FrameB=frame.AtCapture.B,FrameC=frame.AtCapture.C,
                 Parts=v.parts.Select(part=>part.flightID).ToArray(),
-                ReferencePart=v.GetReferenceTransformPart().flightID,EngineConfiguration=EngineSignature(v)
+                ReferencePart=v.GetReferenceTransformPart().flightID,EngineConfiguration=EngineSignature(v,true)
             };
             var built=DunaIntegratedSnapshotBuilder.Build(capture);
             Require(built.Accepted,built.Reason);
@@ -440,7 +443,8 @@ namespace MuMech.Landing
                 Cap=cap,Warp=TimeWarp.CurrentRate,DragArea=area,UsableFuel=usable,Reserve=built.Reserve,
                 Initial=initial,Environment=environment,Propulsion=propulsion,Limits=limits,Settings=settings,Frame=frame,
                 Strategic=strategic,ApproachStartUT=initial.UT,
-                ReferencePart=v.GetReferenceTransformPart().flightID,EngineConfiguration=EngineSignature(v)};
+                ReferencePart=v.GetReferenceTransformPart().flightID,EngineConfiguration=EngineSignature(v,true),
+                EngineConfigurationWithoutThrottle=EngineSignature(v,false)};
         }
         private static Answer Solve(Snapshot s,CancellationToken token)
         {
@@ -587,7 +591,7 @@ namespace MuMech.Landing
             if(!SameContext(core,snap)||FlightGlobals.ActiveVessel!=core.vessel)return "vessel, target, reference part, topology, warp or epoch changed";
             var v=core.vessel;var s=core.VesselState;var body=v.mainBody;
             if((core.Landing.DeployChutes&&s.Parachutes.Count>0)||s.ParachuteDeployed||core.Thrust.LimiterMinThrottle||
-                core.Thrust.DifferentialThrottle||core.Thrust.SmoothThrottle||v.ActionGroups[KSPActionGroup.RCS])
+                core.Thrust.SmoothThrottle||v.ActionGroups[KSPActionGroup.RCS])
                 return "unsupported active actuator or throttle setting";
             if(ReflectionUtils.IsLoadedFAR)return "unsupported aero model";
             double cap=Math.Min(s.ThrottleLimit,s.ThrottleFixedLimit);
@@ -605,7 +609,11 @@ namespace MuMech.Landing
             D.V target=V(body.GetSurfaceNVector(snap.Latitude,snap.Longitude)).Unit;
             if(!snap.Frame.TargetMatches(basis,target,snap.Settings.Common.TargetAtInitialUT,s.Time))
                 return "target frame mismatch";
-            if(checkEngines&&EngineSignature(v)!=snap.EngineConfiguration)return "engine configuration changed";
+            bool includeThrottle=DunaLandingAdmission.EngineSignatureIncludesThrottlePercentages(
+                core.Thrust.DifferentialThrottle);
+            string expectedEngines=includeThrottle?snap.EngineConfiguration:snap.EngineConfigurationWithoutThrottle;
+            if(checkEngines&&EngineSignature(v,includeThrottle)!=expectedEngines)
+                return "engine configuration changed";
             return null;
         }
 

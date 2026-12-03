@@ -155,7 +155,7 @@ namespace MechJebLibTest.LandingPredictionTests
         [Theory]
         [InlineData("Rcs",true,"active RCS unsupported")]
         [InlineData("ChuteDeployed",true,"parachute dynamics unsupported")]
-        [InlineData("DifferentialThrottle",true,"differential throttle model unsupported")]
+        [InlineData("MinimumThrottle",true,"minimum throttle floor unsupported")]
         [InlineData("Smoothing",true,"throttle smoothing model unsupported")]
         [InlineData("Far",true,"FAR aerodynamics unsupported")]
         public void CapturedInputMutationsRefuseUnsupportedProductionConfigurations(string field,bool value,string reason)
@@ -167,6 +167,24 @@ namespace MechJebLibTest.LandingPredictionTests
             var result=DunaIntegratedSnapshotBuilder.Build(input);
             Assert.False(result.Accepted);
             Assert.Equal(reason,result.Reason);
+        }
+
+        [Fact]
+        public void DifferentialThrottleIsAdmittedAndDoesNotChangeTheNumericalSnapshot()
+        {
+            var captured=ReadCapture();
+            var baseline=DunaIntegratedSnapshotBuilder.Build(Input(captured));
+            var differentialInput=Input(captured);differentialInput.DifferentialThrottle=true;
+            var differential=DunaIntegratedSnapshotBuilder.Build(differentialInput);
+            Assert.True(baseline.Accepted,baseline.Reason);
+            Assert.True(differential.Accepted,differential.Reason);
+            Assert.Equal(baseline.Cap,differential.Cap,10);
+            Assert.Equal(baseline.Initial.UT,differential.Initial.UT,10);
+            Assert.Equal(baseline.Initial.Mass,differential.Initial.Mass,10);
+            Assert.Equal(baseline.Propulsion.At(0).Force,differential.Propulsion.At(0).Force,10);
+            Assert.False(DunaLandingAdmission.EngineSignatureIncludesThrottlePercentages(true));
+            Assert.True(DunaLandingAdmission.EngineSignatureIncludesThrottlePercentages(false));
+
         }
 
         [Fact]

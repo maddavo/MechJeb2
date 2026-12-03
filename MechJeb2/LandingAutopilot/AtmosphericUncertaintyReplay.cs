@@ -157,8 +157,15 @@ namespace MuMech.Landing
                 if(d.Valid)command=d.Command;
                 else if(d.Reason=="plan epoch expired"&&TryTerminalExtension(tracker,model,propulsion,state,
                     env.Surface(state.R,state.Velocity),clearance,raw,cap,g,out var t))command=t;
-                else return Finish(D.Outcome.UnknownCapability,"tracking: "+d.Reason+" at UT "+state.UT+
-                    " clearance="+clearance+" positionError="+d.PositionError+" velocityError="+d.VelocityError+" massError="+d.MassError);
+                else
+                {
+                    tracker.ReferenceAt(state.UT,out _,out var failedFeed);
+                    return Finish(D.Outcome.UnknownCapability,"tracking: "+d.Reason+" at UT "+state.UT+
+                        " clearance="+clearance+" positionError="+d.PositionError+" velocityError="+d.VelocityError+
+                        " massError="+d.MassError+" feedThrottle="+failedFeed.Throttle+
+                        " actualThrottle="+state.Throttle+" cap="+cap+
+                        " alignment="+D.V.Dot(state.Forward,failedFeed.Direction.Unit));
+                }
                 if(execution.HasValue)
                 {
                     var timing=execution.Value;

@@ -14,6 +14,9 @@ namespace MuMech.Landing
     // atmospheric descent and contact. No KSP APIs or global optimum claim.
     internal static class AtmosphericStrategicPlanner
     {
+        // Strategic finite-burn seeds use an 85% nominal command; bounded
+        // tracking feedback may request up to the independent 100% CommandCap.
+        internal const double NominalBurnThrottleFraction=.85;
         internal readonly struct Orbit
         {
             internal readonly double SemiMajor,Eccentricity,Periapsis,Apoapsis,Period;
@@ -57,6 +60,8 @@ namespace MuMech.Landing
             internal readonly D.V Direction;
             internal Burn(double delay,double duration,double normal,double throttleFraction=1,D.V direction=default)
             {Delay=delay;Duration=duration;NormalFraction=normal;ThrottleFraction=throttleFraction;Direction=direction;}
+            internal Burn WithThrottleFraction(double fraction)
+                =>new Burn(Delay,Duration,NormalFraction,fraction,Direction);
         }
         internal sealed class Prefix
         {
@@ -117,20 +122,31 @@ namespace MuMech.Landing
         // Never use this impulsive estimate as a feasibility certificate.
         internal static bool PlaneChangeSeed(D.V radial,D.V tangent,D.V normal,D.V target,
             double speed,double desiredSpeed,out double deltaV,out double normalFraction)
+            =>PlaneChangeSeed(radial,tangent,normal,target,0,speed,desiredSpeed,
+                out deltaV,out normalFraction,out _);
+
+        // Keep the radial component of the actual velocity in the finite-burn
+        // seed. The older scalar-normal form silently assumed a circular orbit
+        // and discarded the impulse needed to cancel radial speed.
+        internal static bool PlaneChangeSeed(D.V radial,D.V tangent,D.V normal,D.V target,
+            double radialSpeed,double speed,double desiredSpeed,out double deltaV,
+            out double normalFraction,out D.V direction)
         {
-            deltaV=normalFraction=double.NaN;
-            if(!radial.Valid||!tangent.Valid||!normal.Valid||!target.Valid||
-                !D.Finite(speed)||speed<=0||!D.Finite(desiredSpeed)||desiredSpeed<=0||desiredSpeed>speed)
-                return false;
+            deltaV=normalFraction=double.NaN;direction=default;
+            if(!radial.Valid||Math.Abs(radial.Length-1)>1e-6||!tangent.Valid||Math.Abs(tangent.Length-1)>1e-6||
+                !normal.Valid||Math.Abs(normal.Length-1)>1e-6||!target.Valid||
+                !D.Finite(radialSpeed)||!D.Finite(speed)||speed<=0||
+                !D.Finite(desiredSpeed)||desiredSpeed<=0||desiredSpeed>speed)return false;
             D.V projected=target-radial*D.V.Dot(target,radial);
             if(projected.Length<1e-6)return false;
-            D.V wanted=projected.Unit;
-            double retrograde=speed-desiredSpeed*D.V.Dot(wanted,tangent);
-            double cross=desiredSpeed*D.V.Dot(wanted,normal);
-            double dv=Math.Sqrt(retrograde*retrograde+cross*cross);
-            if(!D.Finite(dv)||dv<=0||retrograde<=0)return false;
-            deltaV=dv;normalFraction=cross/dv;
-            return D.Finite(normalFraction)&&Math.Abs(normalFraction)<1;
+            D.V wanted=projected.Unit*desiredSpeed;
+            D.V incoming=radial*radialSpeed+tangent*speed;
+            D.V impulse=wanted-incoming;
+            double dv=impulse.Length;
+            double cross=D.V.Dot(impulse,normal);
+            if(!D.Finite(dv)||dv<=0||!impulse.Valid)return false;
+            deltaV=dv;normalFraction=cross/dv;direction=impulse.Unit;
+            return D.Finite(normalFraction)&&Math.Abs(normalFraction)<1&&direction.Valid;
         }
 
         // Analytic bound-orbit state only for seed generation. The actual
@@ -236,8 +252,9 @@ namespace MuMech.Landing
                 !D.Finite(burn.ThrottleFraction)||burn.ThrottleFraction<=0||burn.ThrottleFraction>1)return Finish(D.Outcome.InvalidInput);
             var common=settings.Approach.Common;
             double begin=initial.UT+burn.Delay,prep=begin-settings.Preparation;
-            burnEnd=begin+burn.Duration;
-            double end=burnEnd+Math.Max(.5,5*limits.EngineFall);
+            double commandedBurnEnd=begin+burn.Duration;
+            burnEnd=commandedBurnEnd;
+            double end=commandedBurnEnd+Math.Max(.5,5*limits.EngineFall);
             min=env.PhysicalClearance(s);
             if(!D.Finite(min)||min<=0)return Finish(D.Outcome.UnknownTerrain);
             D.V pointing=initial.Forward;
@@ -257,7 +274,7 @@ namespace MuMech.Landing
                         (tangent*(-Math.Sqrt(Math.Max(0,1-burn.NormalFraction*burn.NormalFraction)))+
                         normal*burn.NormalFraction).Unit;aimed=true;
                 }
-                bool powered=s.UT>=begin&&s.UT<burnEnd;
+                bool powered=s.UT>=begin&&s.UT<commandedBurnEnd;
                 if(powered&&D.V.Dot(s.Forward,pointing)<.995)
                     return Finish(D.Outcome.UnknownCapability);
                 D.Command command=new D.Command(powered?common.CommandCap*burn.ThrottleFraction:0,pointing);
@@ -475,35 +492,42 @@ namespace MuMech.Landing
                     // Preserve the existing small-crossrange search, but
                     // do not constrain a large plane change to a small
                     // correction on top of a coplanar deorbit impulse.
-                    const double burnFraction=.85;
+                    const double deorbitThrottleFraction=NominalBurnThrottleFraction;
+                    const double planeChangeThrottleFraction=NominalBurnThrottleFraction;
                     var seeds=new List<Burn>();
                     if(Math.Abs(normal)>.1)
                     {
                         if(TargetTransferSeed(env,initial,orbit,authority,epoch.delay,Math.Min(r-1,depth),
-                            settings.Approach.Common.CommandCap*burnFraction,
+                            settings.Approach.Common.CommandCap*deorbitThrottleFraction,
                             settings.Approach.Common.TargetAtInitialUT,limits.ReserveMass,settings.MaxBurn,
-                            out var transfer,burnFraction))
+                            out var transfer,deorbitThrottleFraction))
                             seeds.Add(transfer);
-                        double angle=2*Math.PI*(epoch.delay-settings.Preparation)/orbit.Period;
-                        D.V radial=up*Math.Cos(angle)+along*Math.Sin(angle);
-                        D.V tangent=D.V.Cross(orbit.Normal,radial).Unit;
-                        D.V future=P.RotateTarget(settings.Approach.Common.TargetAtInitialUT,
-                            env.Omega,epoch.delay+orbit.Period*.325);
-                        double speed=(initial.Velocity-initial.R.Unit*D.V.Dot(initial.R.Unit,initial.Velocity)).Length;
-                        if(PlaneChangeSeed(radial,tangent,orbit.Normal,future,speed,speed-dv,
-                            out double planeDv,out double planeFraction))
+                        if(KeplerState(env,initial,orbit,epoch.delay,out var burnPosition,out var burnVelocity))
                         {
-                            double time=SeedBurnTime(planeDv,initial.Mass,authority.Force,authority.Flow,
-                                settings.Approach.Common.CommandCap*burnFraction);
-                            if(D.Finite(time)&&time>=.5&&time<=settings.MaxBurn&&
-                                time*authority.Flow*settings.Approach.Common.CommandCap*burnFraction<
-                                initial.Mass-limits.ReserveMass)
-                                seeds.Add(new Burn(epoch.delay,time,planeFraction,burnFraction));
+                            D.V radial=burnPosition.Unit;
+                            double radialSpeed=D.V.Dot(burnVelocity,radial);
+                            D.V tangent=(burnVelocity-radial*radialSpeed).Unit;
+                            D.V future=P.RotateTarget(settings.Approach.Common.TargetAtInitialUT,
+                                env.Omega,epoch.delay+orbit.Period*.325);
+                            double speed=(burnVelocity-radial*radialSpeed).Length;
+                            if(PlaneChangeSeed(radial,tangent,orbit.Normal,future,radialSpeed,speed,speed-dv,
+                                out double planeDv,out double planeFraction,out D.V planeDirection))
+                            {
+                                double planeThrottle=settings.Approach.Common.CommandCap*planeChangeThrottleFraction;
+                                double time=SeedBurnTime(planeDv,initial.Mass,authority.Force,authority.Flow,planeThrottle);
+                                if(D.Finite(time)&&time>=.5&&time<=settings.MaxBurn&&
+                                    time*authority.Flow*planeThrottle<initial.Mass-limits.ReserveMass)
+                                    seeds.Add(new Burn(epoch.delay,time,planeFraction,planeChangeThrottleFraction,
+                                        planeDirection));
+                            }
                         }
                     }
                     foreach(double fraction in tilts)
-                        seeds.Add(new Burn(epoch.delay,Math.Min(settings.MaxBurn,Math.Max(.5,
-                            dv/(accel*burnFraction)/Math.Sqrt(1-fraction*fraction))),fraction,burnFraction));
+                    {
+                        double duration=Math.Min(settings.MaxBurn,Math.Max(.5,
+                            dv/(accel*deorbitThrottleFraction)/Math.Sqrt(1-fraction*fraction)));
+                        seeds.Add(new Burn(epoch.delay,duration,fraction,deorbitThrottleFraction));
+                    }
                     foreach(var seed in seeds)
                     {
                         if(workToken.IsCancellationRequested)return Finish(P.SearchStatus.Cancelled);
@@ -514,7 +538,9 @@ namespace MuMech.Landing
                             settings.MaxSteps-steps,false,workToken);
                         prefixes++;steps+=prefix.Steps;
                         diagnostic?.Invoke("prefix "+prefixes+" delay="+epoch.delay+" duration="+duration+
-                            " normal="+fraction+" transfer="+(burn.Direction.Length>.5)+" status="+prefix.Outcome+" height="+env.PhysicalClearance(prefix.End)+
+                            " normal="+fraction+" throttle="+burn.ThrottleFraction+" transfer="+(burn.Direction.Length>.5)+
+                            " direction="+burn.Direction.X+","+burn.Direction.Y+","+burn.Direction.Z+
+                            " status="+prefix.Outcome+" height="+env.PhysicalClearance(prefix.End)+
                             " vRadial="+D.V.Dot(prefix.End.Velocity,prefix.End.R.Unit)+
                             " mass="+prefix.End.Mass+" steps="+steps);
                         if(prefix.Outcome!=D.Outcome.Advanced){unresolved++;continue;}
@@ -575,7 +601,18 @@ namespace MuMech.Landing
                             var screen=AtmosphericUncertaintyReplay.Validate(env,propulsion,limits,tracker,
                                 Math.Min(240000,settings.MaxSteps-steps),workToken,execution);
                             steps+=screen.Steps;
-                            if(!screen.Passed){diagnostic?.Invoke("scenario rejected: "+screen.Reason);unresolved++;continue;}
+                            if(!screen.Passed)
+                            {
+                                diagnostic?.Invoke("scenario rejected: miss="+joined.OriginalMiss+
+                                    " coast="+proposal.Profile.Coast+" duration="+proposal.Profile.Duration+
+                                    " reason="+screen.Reason);
+                                if(screen.Trials!=null)
+                                    foreach(var trial in screen.Trials)
+                                        diagnostic?.Invoke("  scenario "+trial.Name+" outcome="+trial.Outcome+
+                                            " miss="+trial.Miss+" reason="+trial.Reason+
+                                            " endMass="+trial.Mass+" endUT="+trial.EndUT);
+                                unresolved++;continue;
+                            }
                             // The evidence is complete. Expiry at this exact
                             // boundary may stop improvement, not erase it.
                             if(token.IsCancellationRequested)return Finish(P.SearchStatus.Cancelled);

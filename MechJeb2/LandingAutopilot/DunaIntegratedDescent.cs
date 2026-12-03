@@ -349,8 +349,13 @@ namespace MuMech.Landing
                 lastUT=s.Time;
                 bool engines=s.Time>=nextEngineUT;
                 if(engines)nextEngineUT=s.Time+1;
+                bool differential=Core.Thrust.DifferentialThrottle;
                 string reason=DunaIntegratedPreview.LiveCompatibility(Core,snapshot,engines);
                 if(reason!=null)return Finish(reason+"; manual control required");
+                if(differential&&engines&&Core.Thrust.DifferentialThrottleSuccess!=
+                    MechJebModuleThrustController.DifferentialThrottleStatus.SUCCESS)
+                    UnityEngine.Debug.LogWarning("[DunaIntegratedDescent] differential-throttle allocator status="+
+                        Core.Thrust.DifferentialThrottleSuccess+"; retaining main-throttle and attitude guidance");
                 // The live collider-based altitude is not the model's sphere.
                 double clearance=s.AltitudeBottom;
                 if(clearance<1000&&s.Time>=nextSurfaceUT)
@@ -366,12 +371,12 @@ namespace MuMech.Landing
                 double cap=Math.Min(snapshot.Cap,Math.Min(s.ThrottleLimit,s.ThrottleFixedLimit));
                 var actual=DunaIntegratedPreview.LiveState(Core,snapshot);
                 if(attitudeRecovery)return RecoverOrbitalAttitude(actual);
+                bool orbitalPrefix=snapshot.Strategic&&s.Time<snapshot.ApproachStartUT;
+                bool burnWindow=orbitalPrefix&&s.Time>=snapshot.DeorbitStartUT&&s.Time<snapshot.DeorbitEndUT;
                 var decision=tracker.Track(actual,clearance,s.MaxThrustAcceleration,cap,
                     s.LocalGravity,s.MaxEngineResponseTime);
-                bool orbitalPrefix=snapshot.Strategic&&s.Time<snapshot.ApproachStartUT;
                 // Recover before the generic tracking-envelope failure
                 // can terminate an otherwise safely coasting vessel.
-                bool burnWindow=orbitalPrefix&&s.Time>=snapshot.DeorbitStartUT&&s.Time<snapshot.DeorbitEndUT;
                 if(!hazardMode&&burnWindow)
                 {
                     bool hasReference=tracker.ReferenceAt(actual.UT,out _,out var referenceCommand);
